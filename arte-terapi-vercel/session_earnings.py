@@ -26,13 +26,14 @@ def save_rates(app, data):
     month = data.get('ay')
     month_bounds(month)
     tid = app['integer'](data.get('terapist_id'), 1)
+    limit = app['integer'](data.get('esik',80),1,10000)
     first = _percentage(data.get('ilk_80_oran'))
     later = _percentage(data.get('sonraki_oran'))
     with app['transaction']() as conn:
         app['exists'](conn, 'terapistler', tid, 'Terapist')
         conn.execute('INSERT OR REPLACE INTO ayarlar(anahtar,deger) VALUES(?,?)',
                      (RATE_PREFIX + str(tid) + ':' + month,
-                      json.dumps({'ilk_80':str(first),'sonraki':str(later)})))
+                      json.dumps({'esik':limit,'ilk_80':str(first),'sonraki':str(later)})))
     return {'ay':month,'terapist_id':tid,'ilk_80_oran':float(first),
             'sonraki_oran':float(later)}
 
@@ -66,6 +67,10 @@ def report(app, month, therapist_id=None):
             (' AND s.terapist_id=?' if tid else '') +
             ' ORDER BY s.terapist_id,s.tarih,s.saat,s.id',
             [start,end,app['date'].today().isoformat()] + ([tid] if tid else []))
+        cancelled = app['q'](conn, '''SELECT s.tarih,s.saat,s.ucret,d.ad||' '||d.soyad danisan_adi
+            FROM seanslar s JOIN danisanlar d ON d.id=s.danisan_id
+            WHERE s.gelmedi=1 AND s.hak_dustu=1 AND COALESCE(s.gelmedi_nedeni,'')<>'Telafi bekliyor'
+            AND s.tarih BETWEEN ? AND ? ORDER BY s.tarih,s.saat''', (start,end)) if not tid else []
     finally:
         conn.close()
 
@@ -86,12 +91,13 @@ def report(app, month, therapist_id=None):
         ident = int(key[0])
         if ident not in configured or key[1] > configured[ident][0]:
             values = json.loads(row['deger'])
-            configured[ident] = (key[1],Decimal(values['ilk_80']),Decimal(values['sonraki']))
+            configured[ident] = (key[1],Decimal(values['ilk_80']),Decimal(values['sonraki']),values.get('esik',80))
     summaries, first_eighty, later = [], [], []
     for therapist in therapists:
         ident = therapist['id']
         name = (therapist['ad'] + ' ' + (therapist['soyad'] or '')).strip()
         active = configured.get(ident)
+        limit = active[3] if active else 80
         first_rate, later_rate = (active[1],active[2]) if active else DEFAULT_RATES
         initial_total = later_total = Decimal('0.00')
         units = {}
@@ -103,7 +109,7 @@ def report(app, month, therapist_id=None):
             units.setdefault(key,[]).append(session)
         for index, members in enumerate(units.values(), 1):
             first = members[0]
-            rate = first_rate if index <= 80 else later_rate
+            rate = first_rate if index <= limit else later_rate
             # Older completed makeups stored the package fee on the missed source.
             gross = sum((_money(s['kaynak_ucreti'] if s['tip']=='telafi' and
                           not s['ucret'] and s['kaynak_ucreti'] is not None
@@ -118,7 +124,7 @@ def report(app, month, therapist_id=None):
                    'katilimci':len(members),'hediye':sum(bool(s['hediye']) for s in members),
                    'paket_id':first['paket_id'],'seans_ucreti':float(gross),
                    'oran':float(rate),'terapist_kazanci':float(earning)}
-            if index <= 80:
+            if index <= limit:
                 first_eighty.append(row)
                 initial_total += earning
             else:
@@ -127,12 +133,12 @@ def report(app, month, therapist_id=None):
         summaries.append({'terapist_id':ident,'terapist_adi':name,
                           'ilk_80_oran':float(first_rate),'sonraki_oran':float(later_rate),
                           'oran_baslangic':active[0] if active else None,
-                          'ilk_80_adet':min(80,len(units)),
-                          'sonraki_adet':max(0,len(units)-80),
+                          'esik':limit,'ilk_80_adet':min(limit,len(units)),
+                          'sonraki_adet':max(0,len(units)-limit),
                           'ilk_80_kazanc':float(initial_total),
                           'sonraki_kazanc':float(later_total),
                           'toplam_kazanc':float(initial_total+later_total)})
-    return {'ay':month,'terapistler':summaries,'ilk_80':first_eighty,'sonraki':later,
+    return {'iptaller':cancelled,'ay':month,'terapistler':summaries,'ilk_80':first_eighty,'sonraki':later,
             'toplam_seans':len(first_eighty)+len(later),
             'toplam_kazanc':float(sum((Decimal(str(r['toplam_kazanc'])) for r in summaries),Decimal('0.00')))}
 
