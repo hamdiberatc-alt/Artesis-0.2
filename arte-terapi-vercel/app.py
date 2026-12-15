@@ -2031,18 +2031,23 @@ def paketler_listesi(danisan_id=None):
           (SELECT COALESCE(SUM(o.tutar),0) FROM odemeler o WHERE o.paket_id=p.id) tahsilat,
           (SELECT COALESCE(SUM(s.ucret),0) FROM seanslar s WHERE s.paket_id=p.id) kazanilan
           FROM pilates_paketleri p JOIN danisanlar d ON d.id=p.danisan_id'''+(' WHERE p.danisan_id=?' if danisan_id else '')+' ORDER BY p.baslangic DESC,p.id DESC',([danisan_id] if danisan_id else []))
+        if not rows:return []
+        renewals={}
+        for cycle in q(c,'SELECT * FROM pilates_paket_yenilemeleri ORDER BY id'):
+            renewals.setdefault(cycle['paket_id'],[]).append(cycle)
         for r in rows:
             r['kalan']=max(0,r['seans_sayisi']-r['kullanilan'])+max(0,r['hediye_seans']-r['hediye_kullanilan'])
             r['bakiye']=round(max(0,r['fiyat']-r['tahsilat']),2)
-            latest=c.execute('SELECT * FROM pilates_paket_yenilemeleri WHERE paket_id=? ORDER BY id DESC LIMIT 1',(r['id'],)).fetchone()
-            r['yenileme_adedi']=c.execute('SELECT COUNT(*) FROM pilates_paket_yenilemeleri WHERE paket_id=?',(r['id'],)).fetchone()[0]
+            cycles=renewals.get(r['id'],[])
+            latest=cycles[-1] if cycles else None
+            r['yenileme_adedi']=len(cycles)
             r['yenileme_fiyati']=latest['fiyat'] if latest else r['fiyat']
             r['yenileme_seans_sayisi']=latest['seans_sayisi'] if latest else r['seans_sayisi']
             r['yenileme_hediye_seans']=latest['hediye_seans'] if latest else r['hediye_seans']
             r['yenileme_baslangic']=latest['baslangic'] if latest else r['baslangic']
             r['yenileme_bitis']=latest['bitis'] if latest else r['bitis']
             if r['kullanilan']<r['seans_sayisi']:
-                r['sonraki_seans_ucreti']=_paket_seans_ucreti(c,r,r['kullanilan'])
+                r['sonraki_seans_ucreti']=_paket_seans_ucreti(c,r,r['kullanilan'],cycles)
         return rows
     finally:c.close()
 
@@ -2057,17 +2062,21 @@ def paket_seanslari(paket_id):
             WHERE s.paket_id=? ORDER BY s.tarih,s.saat,s.id''',(paket_id,))
     finally:c.close()
 
-def _program_paketi(c, plan, dt):
-    """Use the plan's package while it has rights, then a renewed matching package."""
-    packages=q(c,'''SELECT p.*,
-        (SELECT COUNT(*) FROM seanslar s WHERE s.paket_id=p.id AND s.hak_dustu=1 AND s.hediye=0) kullanilan,
-        (SELECT COUNT(*) FROM seanslar s WHERE s.paket_id=p.id AND s.hak_dustu=1 AND s.hediye=1) hediye_kullanilan
-        FROM pilates_paketleri p WHERE p.danisan_id=? AND p.aktif=1
-        AND p.grup_turu=? AND p.baslangic<=? AND p.bitis>=?
-        ORDER BY p.baslangic DESC,p.id DESC''',(plan['danisan_id'],plan.get('grup_turu') or 'bireysel',dt,dt))
-    available=[p for p in packages if p['kullanilan']<p['seans_sayisi'] or p['hediye_kullanilan']<p['hediye_seans']]
-    linked=next((p for p in available if p['id']==plan.get('paket_id')),None)
-    return (linked or (available[0] if available else None) or {}).get('id') or plan.get('paket_id')
+def _hafta_paketleri(c,start,end):
+    available={}
+    for p in q(c,'''SELECT p.id,p.danisan_id,p.grup_turu,p.baslangic,p.bitis
+        FROM pilates_paketleri p WHERE p.aktif=1 AND p.baslangic<=? AND p.bitis>=?
+        AND (SELECT COUNT(*) FROM seanslar s WHERE s.paket_id=p.id AND s.hak_dustu=1)
+            <p.seans_sayisi+p.hediye_seans ORDER BY p.baslangic DESC,p.id DESC''',(end,start)):
+        available.setdefault((p['danisan_id'],p['grup_turu']),[]).append(p)
+    return available
+
+
+def _program_paketi(available,plan,dt):
+    ids=[p['id'] for p in available.get((plan['danisan_id'],plan['grup_turu']),[])
+         if p['baslangic']<=dt<=p['bitis']]
+    return plan['paket_id'] if not ids or plan['paket_id'] in ids else ids[0]
+
 
 def telafi_planla(d):
     if d.get('islem')=='iptal':
@@ -2121,9 +2130,9 @@ def _paket_seanslarini_yeniden_fiyatlandir(c,paket_id,toplam,seans_sayisi):
         c.execute('UPDATE seanslar SET ucret=?,terapist_payi=?,isletme_payi=?,anlasilan_ucret=? WHERE id=?',(amount,therapist,clinic,amount,row['id']))
         _sync_paid(c,row['id'])
 
-def _paket_seans_ucreti(c,paket,used):
+def _paket_seans_ucreti(c,paket,used,cycles=None):
     """Price the next right from its purchase, without blending prior renewals."""
-    cycles=q(c,'SELECT fiyat,seans_sayisi FROM pilates_paket_yenilemeleri WHERE paket_id=? ORDER BY id',(paket['id'],))
+    if cycles is None:cycles=q(c,'SELECT fiyat,seans_sayisi FROM pilates_paket_yenilemeleri WHERE paket_id=? ORDER BY id',(paket['id'],))
     if not cycles:cycles=[{'fiyat':paket['fiyat'],'seans_sayisi':paket['seans_sayisi']}]
     for cycle in cycles:
         count=cycle['seans_sayisi']
@@ -2151,6 +2160,7 @@ def _yenilenen_programu_aktar(c,p):
         WHERE paket_id=? AND aktif=1)) ORDER BY id''',(previous['id'],previous['id']))
     programs={}
     for plan in plans:
+        if plan.get('notlar')=='[Artesis:ek]':continue
         first=max(begin,plan.get('baslangic') or begin)
         if first>p['bitis']:continue
         old_program=plan.get('program_id') or str(plan['id'])
@@ -2400,7 +2410,7 @@ def gelir_ozet(ay=None,terapist_id=None):
 def haftalik_meta(week_start=None):
     dt=date.fromisoformat(valid_date(week_start or date.today().isoformat()));monday=dt-timedelta(days=dt.weekday());sunday=monday+timedelta(days=6)
     days=[{'index':i,'date':(monday+timedelta(days=i)).isoformat(),'label':(monday+timedelta(days=i)).strftime('%d.%m'),'day_name':WEEKDAY_SHORT[i],'full_name':WEEKDAY_NAMES[i]} for i in range(7)]
-    return monday,sunday,days,[f'{h:02d}:{minute:02d}' for h in range(8,21) for minute in [0,15,30,45]]
+    return monday,sunday,days,[f'{h:02d}:{minute:02d}' for h in range(7,21) for minute in [0,15,30,45]]
 
 def seans_haftalik_programi(week_start=None,terapist_id=None):
     mon,sun,days,hours=haftalik_meta(week_start);c=get_db()
@@ -2426,11 +2436,12 @@ def seans_haftalik_programi(week_start=None,terapist_id=None):
             rows.append({**r,'tarih':r['telafi_plan_tarihi'],'saat':r['telafi_plan_saat'],
                          'kaynak':'telafi_planli','tip':'telafi','gelmedi':0,'hak_dustu':0,
                          'telafi_kaynak_id':r['id'],'telafi_kaynak_tarihi':r['tarih']})
+        available=_hafta_paketleri(c,mon.isoformat(),sun.isoformat())
         plans=haftalik_program_sablonlari_listesi(terapist_id,mon.isoformat(),sun.isoformat())
         for p in plans:
             dt=(mon+timedelta(days=p['gun_index'])).isoformat()
             if (not p.get('baslangic') or dt>=p['baslangic']) and (not p.get('bitis') or dt<=p['bitis']) and (dt,p['danisan_id'],p['saat']) not in keys:
-                rows.append({**p,'paket_id':_program_paketi(c,p,dt) if p.get('paket_id') else None,
+                rows.append({**p,'paket_id':_program_paketi(available,p,dt) if p.get('paket_id') else None,
                              'tarih':dt,'kaynak':'planli','tip':'normal'})
         rows.sort(key=lambda x:(x['tarih'],x.get('saat') or ''))
         return {'week_start':mon.isoformat(),'week_end':sun.isoformat(),'days':days,'items':rows,'hours':hours}
@@ -2794,6 +2805,8 @@ class Handler(BaseHTTPRequestHandler):
                 d=client_statement(integer(qs.get('id'),1),qs.get('start'),qs.get('end'),qs.get('future_end'),flag(qs.get('reports')),flag(qs.get('measurements')))
                 return self._send(statement_html(d),ctype='text/html; charset=utf-8') if path=='/danisan-dokumu' else self._send(d)
             if path=='/api/mobile':return self._send(mobile_connection_info(self.server))
+            if path=='/api/studio':
+                return self._send(studio_data())
             if path=='/api/bootstrap':return self._send({'terapistler':terapistler_listesi(True),'hizmetler':hizmetler_listesi(include_inactive=True),'odalar':odalar_listesi(),'danisanlar':danisanlar_listesi(),'paketler':paketler_listesi(),'klinik':ayar_al('klinik_adi','Arte Terapi'),'version':APP_VERSION})
             if path=='/api/list':return self._send(_list_kind(qs.get('kind'),qs))
             if path=='/api/package-sessions':return self._send(paket_seanslari(integer(qs.get('id'),1)))
@@ -3508,6 +3521,10 @@ def grup_programi_kaydet(d):
         if warnings and not flag(d.get('conflict_override')):return {'saved':False,'conflicts':warnings}
         with transaction() as c:
             for member,package in packages:
+                if d.get('replace_weekly'):
+                    c.execute("""UPDATE haftalik_program_sablonlari SET aktif=0
+                        WHERE danisan_id=? AND paket_id=? AND aktif=1 AND baslangic<>bitis
+                        AND baslangic<=? AND bitis>=?""",(member['danisan_id'],package['id'],end,start))
                 program=secrets.token_hex(16)
                 for slot in cleaned:
                     c.execute('''INSERT INTO haftalik_program_sablonlari(danisan_id,terapist_id,hizmet_id,gun_index,saat,sure_dk,oda_id,aktif,notlar,grup_turu,program_id,paket_id,baslangic,bitis) VALUES(?,?,?,?,?,?,?,1,?,?,?,?,?,?)''',(member['danisan_id'],tid,hid,slot['gun_index'],slot['saat'],duration,room,str(d.get('notlar') or ''),package['grup_turu'],program,package['id'],start,end))
@@ -3580,6 +3597,7 @@ def _yenilenen_programu_uzat(c,paket,baslangic,bitis):
     plans=q(c,'''SELECT * FROM haftalik_program_sablonlari WHERE paket_id=? AND aktif=1
         AND bitis<>'' AND bitis=(SELECT MAX(bitis) FROM haftalik_program_sablonlari
         WHERE paket_id=? AND aktif=1) ORDER BY id''',(paket['id'],paket['id']))
+    plans=[p for p in plans if p.get('notlar')!='[Artesis:ek]']
     if baslangic<=(date.fromisoformat(paket['bitis'])+timedelta(days=1)).isoformat():
         for plan in plans:
             c.execute('UPDATE haftalik_program_sablonlari SET bitis=? WHERE id=?',(bitis,plan['id']))
@@ -3886,12 +3904,101 @@ def kayitli_seans_terapist_degistir(d):
         c.execute('UPDATE odemeler SET terapist_id=? WHERE seans_id=?',(tid,sid))
     return {'seans_id':sid,'terapist_id':tid}
 
+def studio_data():
+    c=get_db()
+    try:
+        members=q(c,"SELECT id,ad,soyad,telefon,terapist_id,cinsiyet,dogum_tarihi FROM danisanlar WHERE aktif=1 ORDER BY ad,soyad")
+        ages={r['anahtar']:r['deger'] for r in q(c,"SELECT * FROM ayarlar WHERE anahtar LIKE 'yas:%'")}
+        for m in members:
+            m['yas']=ages.get('yas:'+str(m['id']))
+        waiting=q(c,"""SELECT id,danisan_id,paket_id,tarih,saat,telafi_plan_tarihi,telafi_plan_saat
+            FROM seanslar s WHERE gelmedi_nedeni='Telafi bekliyor'
+            AND NOT EXISTS(SELECT 1 FROM seanslar t WHERE t.telafi_kaynak_id=s.id) ORDER BY tarih""")
+        return dict(members=members,packages=paketler_listesi(),plans=haftalik_program_sablonlari_listesi(),
+            rates=q(c,'SELECT * FROM pilates_tarifeleri ORDER BY seans_sayisi,id'),
+            staff=terapistler_listesi(True),services=[h for h in hizmetler_listesi() if h['kategori']=='pilates'],
+            groups=gruplar_listesi(),waiting=waiting)
+    finally:c.close()
+
+
+def studio_member(d):
+    with atomic_registration() as c:
+        key='uyelik:'+required(d.get('key'),'Kayıt anahtarı')
+        prior=c.execute('SELECT sonuc FROM kayit_islemleri WHERE istek_id=?',(key,)).fetchone()
+        if prior:return json.loads(prior[0])
+        did=integer(d['id'],1) if d.get('id') else None
+        if d.get('ad'):
+            profile={k:d[k] for k in ('ad','soyad','telefon','cinsiyet','terapist_id','terapist_gecis_tarihi') if k in d}
+            if did:danisan_guncelle(dict(profile,id=did))
+            else:did=danisan_ekle(profile)
+            if d.get('yas') not in (None,''):
+                c.execute('INSERT OR REPLACE INTO ayarlar VALUES(?,?)',('yas:'+str(did),str(integer(d['yas'],1,120))))
+        exists(c,'danisanlar',did,'Üye')
+        if d.get('tarife'):
+            rate=exists(c,'pilates_tarifeleri',d['tarife'],'Paket')
+            start=date.fromisoformat(valid_date(d.get('baslangic')))
+            end=start+timedelta(days=rate['hafta']*7-1)
+            pid=paket_kaydet(dict(danisan_id=did,ad=rate['ad'],grup_turu=d['grup_turu'],
+                grup_id=d.get('grup_id') or None,baslangic=start.isoformat(),bitis=end.isoformat(),
+                fiyat=money(d['fiyat']),seans_sayisi=rate['seans_sayisi'],hediye_seans=rate['hediye_seans'],
+                yenilenen_paket_id=d.get('onceki')))
+            if money(d.get('odeme') or 0):
+                _payment_write(c,dict(danisan_id=did,paket_id=pid,tutar=d['odeme'],tarih=date.today().isoformat(),yontem=d.get('yontem','nakit')))
+        c.execute('INSERT INTO kayit_islemleri VALUES(?,?)',(key,json.dumps(did)))
+        return did
+
+
+def studio_attendance(d):
+    rows=d.get('rows')
+    status=d.get('status')
+    if not isinstance(rows,list) or not 1<=len(rows)<=3 or status not in ('done','cancel','makeup'):
+        raise ValueError('Katılım seçimi geçersiz.')
+    present={integer(i,1) for i in d.get('present',[])}
+    members={integer(r['danisan_id'],1) for r in rows}
+    if len(members)!=len(rows) or (status=='done' and (not present or not present<=members)):
+        raise ValueError('Katılan üyeleri seçin.')
+    saved=[]
+    with atomic_registration() as c:
+        signature=None
+        for row in rows:
+            p=exists(c,'pilates_paketleri',row.get('paket_id'),'Paket')
+            sig=(p.get('grup_id'),p['grup_turu'],row['tarih'],row['saat'],row['terapist_id'],row['hizmet_id'])
+            if signature and (signature!=sig or p['grup_turu']=='bireysel'):
+                raise ValueError('Aynı gruba ait seansları seçin.')
+            signature=sig
+            entry={k:row[k] for k in ('danisan_id','terapist_id','hizmet_id','paket_id','tarih','saat','sure_dk','oda_id','program_id') if k in row}
+            if row['kaynak']=='gerceklesen':
+                old=exists(c,'seanslar',row['id'],'Seans')
+                if old['danisan_id']!=row['danisan_id']:raise ValueError('Üye eşleşmedi.')
+                entry['id']=old['id']
+            elif row['kaynak']=='telafi_planli':
+                if status!='done':
+                    telafi_planla(dict(id=row['telafi_kaynak_id'],islem='iptal' if status=='cancel' else 'yeniden'))
+                    continue
+                entry.update(tip='telafi',telafi_kaynak_id=row['telafi_kaynak_id'])
+            else:
+                entry.update(plan_tarihi=row['tarih'],planlanan_saat=row['saat'])
+                if status=='done':
+                    pending=c.execute("""SELECT id FROM seanslar s WHERE paket_id=? AND tarih<?
+                        AND gelmedi_nedeni='Telafi bekliyor' AND COALESCE(telafi_plan_tarihi,'')=''
+                        AND NOT EXISTS(SELECT 1 FROM seanslar t WHERE t.telafi_kaynak_id=s.id)
+                        ORDER BY tarih,saat,id LIMIT 1""",(p['id'],row['tarih'])).fetchone()
+                    if pending:entry.update(tip='telafi',telafi_kaynak_id=pending[0])
+            sid=seans_kaydet(dict(entry,gelmedi=int(status!='done'),hak_dustu=int(status!='makeup'),
+                gelmedi_nedeni='Telafi bekliyor' if status=='makeup' else 'İptal edildi'))
+            if status=='done' and row['danisan_id'] not in present:
+                c.execute("UPDATE seanslar SET gelmedi_nedeni='Grup tamamlandı · katılmadı' WHERE id=?",(sid,))
+            saved.append(sid)
+    return saved
+
 _SAVE_318=_save_kind
 def _save_kind(kind,d):
+    if kind=='uyelik':return studio_member(d)
+    if kind=='yoklama':return studio_attendance(d)
     if kind=='kayitli_seans_terapisti':return kayitli_seans_terapist_degistir(d)
     return _SAVE_318(kind,d)
 
-APP_VERSION='3.21.5'
+APP_VERSION='2.0.0'
 _INIT_3211=init_db
 
 def init_db():

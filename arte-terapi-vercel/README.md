@@ -1,4 +1,6 @@
-# Arte Terapi — Vercel bulut sürümü 3.21.5
+# Artesis v2
+
+Haftalık Program, Üyeler, Maliye ve Ayarlar için Alt+1–4 kullanın. Üyelerden paket satın alıp program belirleyin. Grup paketlerini Grup oluştur ile bağlayın. Takvimde kartı seçip katılanları işaretleyin. En az bir kişi katıldığında tüm grubun hakları düşer. Bekleyen telafi bir sonraki uygun katılımda kullanılır veya takvimden ayrıca planlanır. Maliye ayarları seçilen aydan itibaren geçerlidir.
 
 Danışan, pilates paketleri, kişi bazlı ödemeler, haftalık program, ölçümler ve raporlar için Vercel + Turso **libSQL** sürümü. Python 3.12+ kullanır; ek Python paketi gerekmez.
 
